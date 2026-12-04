@@ -1,5 +1,8 @@
 import express from "express";
+import fs from "fs";
 import http from "http";
+import os from "os";
+import path from "path";
 import crypto from "crypto";
 import { WebSocket, WebSocketServer } from "ws";
 const HEARTBEAT_INTERVAL_MS = 5e3;
@@ -897,13 +900,149 @@ async function startServer() {
       removePlayerFromCurrentRoom(playerId, false);
     });
   });
+  // =========================================================================
+  // ONLINE LEADERBOARD API (GET /api/leaderboard & POST /api/leaderboard/submit)
+  // =========================================================================
+  const LEADERBOARD_FILE = path.join(os.tmpdir(), "stiny-runy-leaderboard.json");
+  const VALID_HOUSES = new Set(["kotliky", "svicny", "lektvary", "sovy"]);
+  const leaderboardMap = new Map();
+
+  try {
+    if (fs.existsSync(LEADERBOARD_FILE)) {
+      const saved = JSON.parse(fs.readFileSync(LEADERBOARD_FILE, "utf8"));
+      if (Array.isArray(saved)) {
+        for (const item of saved) {
+          if (item && typeof item.id === "string") {
+            leaderboardMap.set(item.id, item);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore transient file read errors on cold start
+  }
+
+  let leaderboardSaveTimer = null;
+  function scheduleLeaderboardSave() {
+    if (leaderboardSaveTimer) return;
+    leaderboardSaveTimer = setTimeout(() => {
+      leaderboardSaveTimer = null;
+      try {
+        fs.writeFileSync(
+          LEADERBOARD_FILE,
+          JSON.stringify(Array.from(leaderboardMap.values())),
+          "utf8"
+        );
+      } catch {
+        // Ignore filesystem persistence errors on ephemeral containers
+      }
+    }, 1500);
+  }
+
+  app.post("/api/leaderboard/submit", (req, res) => {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const rawId = typeof body.playerId === "string" ? body.playerId.trim().slice(0, 64) : "";
+    if (!rawId) {
+      res.status(400).json({ ok: false, error: "Missing playerId" });
+      return;
+    }
+
+    const name =
+      typeof body.name === "string" && body.name.trim()
+        ? body.name.trim().slice(0, 24)
+        : "Kouzelník";
+    const house = VALID_HOUSES.has(body.house) ? body.house : "kotliky";
+    const clampInt = (v, min, max) => {
+      const n = Math.floor(Number(v) || 0);
+      return Math.max(min, Math.min(max, n));
+    };
+
+    const level = clampInt(body.level, 1, 80);
+    const deepestRoom = clampInt(body.deepestRoom, 0, 999);
+    const bossesDefeated = clampInt(body.bossesDefeated, 0, 99999);
+    const towerBestFloor = clampInt(body.towerBestFloor, 0, 9999);
+    const prestigeLevel = clampInt(body.prestigeLevel, 0, 999);
+    const rawFastest =
+      body.fastestAreaSec !== null && body.fastestAreaSec !== undefined
+        ? Number(body.fastestAreaSec)
+        : null;
+    const fastestAreaSec =
+      rawFastest !== null && Number.isFinite(rawFastest) && rawFastest >= 10 && rawFastest <= 99999
+        ? Math.round(rawFastest)
+        : null;
+
+    const existing = leaderboardMap.get(rawId);
+    const mergedFastest =
+      existing?.fastestAreaSec != null && fastestAreaSec != null
+        ? Math.min(existing.fastestAreaSec, fastestAreaSec)
+        : fastestAreaSec ?? existing?.fastestAreaSec ?? null;
+
+    const record = {
+      id: rawId,
+      name,
+      house,
+      level: Math.max(level, existing?.level || 1),
+      deepestRoom: Math.max(deepestRoom, existing?.deepestRoom || 0),
+      bossesDefeated: Math.max(bossesDefeated, existing?.bossesDefeated || 0),
+      fastestAreaSec: mergedFastest,
+      towerBestFloor: Math.max(towerBestFloor, existing?.towerBestFloor || 0),
+      prestigeLevel: Math.max(prestigeLevel, existing?.prestigeLevel || 0),
+      updatedAt: Date.now()
+    };
+
+    leaderboardMap.set(rawId, record);
+
+    // Keep top 500 entries by combined score to bound memory
+    if (leaderboardMap.size > 500) {
+      const sorted = Array.from(leaderboardMap.values()).sort(
+        (a, b) =>
+          b.deepestRoom * 100 +
+          b.level * 10 +
+          b.bossesDefeated -
+          (a.deepestRoom * 100 + a.level * 10 + a.bossesDefeated)
+      );
+      leaderboardMap.clear();
+      for (const rec of sorted.slice(0, 500)) {
+        leaderboardMap.set(rec.id, rec);
+      }
+    }
+
+    scheduleLeaderboardSave();
+    res.json({ ok: true, entry: record, totalPlayers: leaderboardMap.size });
+  });
+
+  app.get("/api/leaderboard", (_req, res) => {
+    const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const entries = Array.from(leaderboardMap.values()).map((rec) => ({
+      id: rec.id,
+      name: rec.name,
+      house: rec.house,
+      level: rec.level,
+      deepestRoom: rec.deepestRoom,
+      bossesDefeated: rec.bossesDefeated,
+      fastestAreaSec: rec.fastestAreaSec,
+      towerBestFloor: rec.towerBestFloor,
+      prestigeLevel: rec.prestigeLevel,
+      isFriend: false,
+      isWeeklyActive: (rec.updatedAt || 0) >= weekAgo,
+      updatedAt: rec.updatedAt || 0
+    }));
+    res.json({
+      ok: true,
+      count: entries.length,
+      updatedAt: Date.now(),
+      entries
+    });
+  });
+
   app.get("/", (_req, res) => {
     res.json({
       ok: true,
       service: "Stiny Runy Multiplayer Server",
       wsPath: "/ws",
       activeRooms: rooms.size,
-      connectedSockets: wss.clients.size
+      connectedSockets: wss.clients.size,
+      leaderboardPlayers: leaderboardMap.size
     });
   });
   const PORT = Number(process.env.PORT) || 3e3;
