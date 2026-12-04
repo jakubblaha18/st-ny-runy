@@ -1,0 +1,17 @@
+{
+  "name": "stiny-runy-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Multiplayer WebSocket server pro hru Stíny Runy (PvP & Co-op)",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "ws": "^8.23.0"
+  }
+}
